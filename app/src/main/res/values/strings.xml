@@ -1,0 +1,19 @@
+<resources>
+    <string name="app_name">FloatDock</string>
+    <string name="notif_channel_name">FloatDock Service</string>
+    <string name="notif_channel_desc">Keeps the floating dock bubble and minimized background apps active.</string>
+    <string name="notif_title">FloatDock Active</string>
+    <string name="notif_action_show_panel">Open Dock</string>
+    <string name="notif_action_stop">Stop</string>
+    <string name="nav_home">Home</string>
+    <string name="nav_apps">Apps</string>
+    <string name="nav_style">Style</string>
+    <string name="nav_settings">Shizuku</string>
+    <string name="cd_app_logo">FloatDock app emblem</string>
+    <string name="cd_floating_bubble">Open floating app dock</string>
+    <string name="cd_minimize_window">Minimize floating app to icon bubble</string>
+    <string name="cd_close_window">Close floating app</string>
+    <string name="cd_expand_window">Open app in fullscreen</string>
+    <string name="cd_back_window">Send back key to floating app</string>
+    <string name="cd_resize_window">Drag to resize floating window</string>
+</resources>

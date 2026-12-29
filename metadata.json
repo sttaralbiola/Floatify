@@ -1,0 +1,6 @@
+{
+  "name": "FloatDock",
+  "description": "Floating app window manager and iPhone-style AssistiveTouch launcher powered by Shizuku, featuring minimizable icon bubbles and screen-off background persistence.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
