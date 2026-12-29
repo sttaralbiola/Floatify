@@ -37,6 +37,7 @@ import android.widget.ScrollView
 import android.widget.TextView
 import androidx.annotation.DrawableRes
 import androidx.core.app.NotificationCompat
+import androidx.core.content.ContextCompat
 import com.example.MainActivity
 import com.example.R
 import com.example.data.AppCatalogRepository
@@ -77,6 +78,7 @@ class FloatingOverlayService : Service() {
     private var pulseAnimator: ObjectAnimator? = null
     private var panelView: View? = null
     private var dimJob: Job? = null
+    private var screenOffKeepAliveJob: Job? = null
 
     private val activeWindows = mutableListOf<FloatingWindowHost>()
 
@@ -89,16 +91,23 @@ class FloatingOverlayService : Service() {
                 Intent.ACTION_SCREEN_OFF -> {
                     OverlayStateHolder.setScreenOff(true)
                     ensureWakeLocks()
-                    activeWindows.forEach { it.ensureBackgroundSurfaceAlive() }
+                    activeWindows.forEach { it.onScreenOff() }
+                    startScreenOffHeartbeat()
+                    if (ShizukuManager.state.value.isReady && activeWindows.isNotEmpty()) {
+                        val pkgs = activeWindows.map { it.packageName }
+                        scope.launch { ShizukuManager.whitelistPackages(pkgs) }
+                    }
                     EventLogManager.log(
                         "ScreenOff",
-                        "Screen off — keeping ${activeWindows.size} floating app(s) alive with wake lock",
+                        "Screen off — keeping ${activeWindows.size} floating app(s) alive with drain surface & wake lock",
                         LogSeverity.INFO
                     )
                 }
                 Intent.ACTION_SCREEN_ON -> {
                     OverlayStateHolder.setScreenOff(false)
-                    EventLogManager.log("ScreenOn", "Screen on — floating windows ready", LogSeverity.INFO)
+                    stopScreenOffHeartbeat()
+                    activeWindows.forEach { it.onScreenOn() }
+                    EventLogManager.log("ScreenOn", "Screen on — re-attached ${activeWindows.size} live window(s)", LogSeverity.INFO)
                 }
             }
         }
@@ -122,7 +131,12 @@ class FloatingOverlayService : Service() {
             addAction(Intent.ACTION_SCREEN_OFF)
             addAction(Intent.ACTION_SCREEN_ON)
         }
-        registerReceiver(screenReceiver, filter)
+        ContextCompat.registerReceiver(
+            this,
+            screenReceiver,
+            filter,
+            ContextCompat.RECEIVER_NOT_EXPORTED
+        )
 
         scope.launch {
             installedAppsMap = appCatalog.loadLaunchableApps().associateBy { it.packageName }
@@ -216,6 +230,7 @@ class FloatingOverlayService : Service() {
     }
 
     override fun onDestroy() {
+        stopScreenOffHeartbeat()
         runCatching { unregisterReceiver(screenReceiver) }
         dismissPanel()
         activeWindows.toList().forEach { it.close() }
@@ -226,6 +241,23 @@ class FloatingOverlayService : Service() {
         EventLogManager.log("Service", "FloatDock bubble service stopped", LogSeverity.INFO)
         scope.cancel()
         super.onDestroy()
+    }
+
+    private fun startScreenOffHeartbeat() {
+        screenOffKeepAliveJob?.cancel()
+        screenOffKeepAliveJob = scope.launch {
+            while (true) {
+                delay(15_000L)
+                if (activeWindows.isEmpty()) break
+                ensureWakeLocks()
+                activeWindows.forEach { it.ensureBackgroundSurfaceAlive() }
+            }
+        }
+    }
+
+    private fun stopScreenOffHeartbeat() {
+        screenOffKeepAliveJob?.cancel()
+        screenOffKeepAliveJob = null
     }
 
     @SuppressLint("WakelockTimeout")
@@ -330,12 +362,16 @@ class FloatingOverlayService : Service() {
             text = activeWindows.size.toString()
         }
         val badgeSize = OverlayThemeHelper.dp(this, 20f)
-        container.addView(badge, FrameLayout.LayoutParams(badgeSize, badgeSize, Gravity.TOP or Gravity.END))
+        val badgeParams = FrameLayout.LayoutParams(badgeSize, badgeSize, Gravity.TOP or Gravity.END).apply {
+            topMargin = OverlayThemeHelper.dp(this@FloatingOverlayService, 1f)
+            marginEnd = OverlayThemeHelper.dp(this@FloatingOverlayService, 1f)
+        }
+        container.addView(badge, badgeParams)
         badgeView = badge
 
         val screenW = resources.displayMetrics.widthPixels
         val screenH = resources.displayMetrics.heightPixels
-        val totalSize = sizePx + OverlayThemeHelper.dp(this, 8f)
+        val totalSize = sizePx + OverlayThemeHelper.dp(this, 14f)
 
         val params = WindowManager.LayoutParams(
             totalSize,
@@ -935,6 +971,9 @@ class FloatingOverlayService : Service() {
             }
         )
         activeWindows.add(host)
+        if (currentSettings.keepScreenOffWakeLock && ShizukuManager.state.value.isReady) {
+            scope.launch { ShizukuManager.whitelistPackages(listOf(packageName)) }
+        }
         host.start(activeWindows.lastIndex)
         syncSessionsState()
     }

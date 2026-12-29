@@ -6,21 +6,27 @@ import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.Color
+import android.graphics.Outline
 import android.graphics.PixelFormat
-import android.graphics.SurfaceTexture
 import android.graphics.Typeface
 import android.hardware.display.DisplayManager
 import android.hardware.display.VirtualDisplay
+import android.media.ImageReader
 import android.os.Build
+import android.os.Handler
+import android.os.HandlerThread
 import android.os.SystemClock
 import android.text.TextUtils
 import android.view.Gravity
 import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.Surface
-import android.view.TextureView
+import android.view.SurfaceHolder
+import android.view.SurfaceView
 import android.view.View
+import android.view.ViewOutlineProvider
 import android.view.WindowManager
+import android.view.animation.DecelerateInterpolator
 import android.view.animation.OvershootInterpolator
 import android.widget.FrameLayout
 import android.widget.ImageView
@@ -41,7 +47,8 @@ import kotlinx.coroutines.launch
 import kotlin.math.abs
 
 /**
- * Hosts a single floating app window with real vector chrome controls:
+ * Hosts a single floating app window backed by a direct hardware SurfaceView (zero GPU copy,
+ * no TextureView black-box/crop artifacts) with real vector chrome controls:
  * Back, Pin/Lock Position, Ghost Opacity Cycle, Fullscreen Expand, Minimize (-), and Close.
  */
 class FloatingWindowHost(
@@ -67,16 +74,21 @@ class FloatingWindowHost(
 
     private var windowView: View? = null
     private var windowParams: WindowManager.LayoutParams? = null
-    private var textureView: TextureView? = null
-    private var offscreenTexture: SurfaceTexture? = null
-    private var offscreenSurface: Surface? = null
-    private var liveSurface: Surface? = null
+    private var surfaceView: SurfaceView? = null
+    private var surfaceHolderRef: SurfaceHolder? = null
+    private var hintPillRef: TextView? = null
+    private var offscreenReader: ImageReader? = null
+    private var offscreenThread: HandlerThread? = null
+    private var offscreenHandler: Handler? = null
+    private var offscreenReaderW = 0
+    private var offscreenReaderH = 0
     private var virtualDisplay: VirtualDisplay? = null
 
     private var miniBubbleView: View? = null
     private var miniBubbleParams: WindowManager.LayoutParams? = null
     private var pinBtnIcon: ImageView? = null
     private var opacityBtnIcon: ImageView? = null
+    private var alphaAnimator: ValueAnimator? = null
 
     private var displayWidth = 720
     private var displayHeight = 1280
@@ -93,7 +105,9 @@ class FloatingWindowHost(
 
     private var isDestroyed = false
     private var hasLaunched = false
+    private var isResizing = false
     private var touchDownTime = 0L
+    private var lastTitleTapMs = 0L
 
     val virtualDisplayId: Int
         get() = virtualDisplay?.display?.displayId ?: -1
@@ -132,6 +146,15 @@ class FloatingWindowHost(
         )
     }
 
+    private fun makeEven(value: Int): Int = (value and 1.inv()).coerceAtLeast(320)
+
+    private fun computeDisplayDpi(widthPx: Int): Int {
+        val realDpi = context.resources.displayMetrics.densityDpi
+        // Target ~390-410dp virtual width so mobile sites/apps never wrap awkwardly
+        val targetDpi = (widthPx * 160f / 390f).toInt()
+        return targetDpi.coerceIn(140, realDpi.coerceAtLeast(240))
+    }
+
     private fun launchNativeFreeform(offsetIndex: Int) {
         val w = (screenWidth * preset.widthRatio).toInt()
         val h = (screenHeight * preset.heightRatio).toInt()
@@ -164,29 +187,38 @@ class FloatingWindowHost(
     @SuppressLint("ClickableViewAccessibility")
     private fun createVirtualWindow(offsetIndex: Int) {
         val palette = OverlayThemeHelper.paletteFor(themeStyle)
-        val winW = (screenWidth * preset.widthRatio).toInt().coerceIn(
-            OverlayThemeHelper.dp(context, 250f),
-            screenWidth - OverlayThemeHelper.dp(context, 20f)
+        val winW = makeEven(
+            (screenWidth * preset.widthRatio).toInt().coerceIn(
+                OverlayThemeHelper.dp(context, 260f),
+                screenWidth - OverlayThemeHelper.dp(context, 20f)
+            )
         )
-        val winH = (screenHeight * preset.heightRatio).toInt().coerceIn(
-            OverlayThemeHelper.dp(context, 290f),
-            screenHeight - OverlayThemeHelper.dp(context, 110f)
+        val winH = makeEven(
+            (screenHeight * preset.heightRatio).toInt().coerceIn(
+                OverlayThemeHelper.dp(context, 320f),
+                screenHeight - OverlayThemeHelper.dp(context, 120f)
+            )
         )
         val titleHeight = OverlayThemeHelper.dp(context, 44f)
+        val cornerRadiusPx = OverlayThemeHelper.dpf(context, 20f)
 
-        displayWidth = winW.coerceAtLeast(360)
-        displayHeight = (winH - titleHeight).coerceAtLeast(420)
-        displayDpi = (context.resources.displayMetrics.densityDpi * 0.65f).toInt().coerceIn(160, 320)
+        displayWidth = winW
+        displayHeight = makeEven(winH - titleHeight - 1)
+        displayDpi = computeDisplayDpi(displayWidth)
 
         val root = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
-            alpha = windowOpacity
             background = OverlayThemeHelper.roundedRect(
                 fillColor = palette.glassBg,
-                radiusPx = OverlayThemeHelper.dpf(context, 22f),
+                radiusPx = cornerRadiusPx,
                 strokeColor = palette.glassBorder,
                 strokeWidthPx = OverlayThemeHelper.dp(context, 1.5f)
             )
+            outlineProvider = object : ViewOutlineProvider() {
+                override fun getOutline(view: View, outline: Outline) {
+                    outline.setRoundRect(0, 0, view.width, view.height, cornerRadiusPx)
+                }
+            }
             clipToOutline = true
             elevation = OverlayThemeHelper.dpf(context, 18f)
         }
@@ -201,10 +233,7 @@ class FloatingWindowHost(
                 OverlayThemeHelper.dp(context, 6f),
                 0
             )
-            background = OverlayThemeHelper.roundedRect(
-                fillColor = palette.titleBarBg,
-                radiusPx = OverlayThemeHelper.dpf(context, 20f)
-            )
+            setBackgroundColor(palette.titleBarBg)
         }
 
         val iconView = ImageView(context).apply {
@@ -302,17 +331,26 @@ class FloatingWindowHost(
             LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 1)
         )
 
-        // Content container
+        // Content container hosting direct hardware SurfaceView
         val contentFrame = FrameLayout(context).apply {
             setBackgroundColor(Color.parseColor("#FF040405"))
         }
 
-        val tv = TextureView(context).apply {
-            isOpaque = false
+        val sv = SurfaceView(context).apply {
+            holder.setFormat(PixelFormat.OPAQUE)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                val bottomRadius = cornerRadiusPx
+                outlineProvider = object : ViewOutlineProvider() {
+                    override fun getOutline(view: View, outline: Outline) {
+                        outline.setRoundRect(0, -bottomRadius.toInt(), view.width, view.height, bottomRadius)
+                    }
+                }
+                clipToOutline = true
+            }
         }
-        textureView = tv
+        surfaceView = sv
         contentFrame.addView(
-            tv,
+            sv,
             FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT)
         )
 
@@ -338,6 +376,7 @@ class FloatingWindowHost(
                 strokeWidthPx = 1
             )
         }
+        hintPillRef = hintPill
         contentFrame.addView(
             hintPill,
             FrameLayout.LayoutParams(
@@ -347,24 +386,39 @@ class FloatingWindowHost(
             )
         )
 
-        // Bottom-right resize grip
+        // Sleek bottom-right diagonal resize corner grip
         val resizeHandle = FrameLayout(context).apply {
             contentDescription = context.getString(R.string.cd_resize_window)
-            val gripDot = View(context).apply {
-                background = OverlayThemeHelper.circle(palette.accent)
+            val badgeBg = FrameLayout(context).apply {
+                background = OverlayThemeHelper.roundedRect(
+                    fillColor = Color.parseColor("#880D0E12"),
+                    radiusPx = OverlayThemeHelper.dpf(context, 10f),
+                    strokeColor = Color.parseColor("#44FFFFFF"),
+                    strokeWidthPx = 1
+                )
+                val gripIcon = ImageView(context).apply {
+                    setImageResource(R.drawable.ic_ov_resize)
+                    setColorFilter(palette.accent)
+                    val p = OverlayThemeHelper.dp(context, 4f)
+                    setPadding(p, p, p, p)
+                }
+                addView(
+                    gripIcon,
+                    FrameLayout.LayoutParams(
+                        FrameLayout.LayoutParams.MATCH_PARENT,
+                        FrameLayout.LayoutParams.MATCH_PARENT
+                    )
+                )
             }
+            val badgeSz = OverlayThemeHelper.dp(context, 22f)
             addView(
-                gripDot,
-                FrameLayout.LayoutParams(
-                    OverlayThemeHelper.dp(context, 9f),
-                    OverlayThemeHelper.dp(context, 9f),
-                    Gravity.BOTTOM or Gravity.END
-                ).apply {
-                    setMargins(0, 0, OverlayThemeHelper.dp(context, 7f), OverlayThemeHelper.dp(context, 7f))
+                badgeBg,
+                FrameLayout.LayoutParams(badgeSz, badgeSz, Gravity.BOTTOM or Gravity.END).apply {
+                    setMargins(0, 0, OverlayThemeHelper.dp(context, 4f), OverlayThemeHelper.dp(context, 4f))
                 }
             )
         }
-        val handleSize = OverlayThemeHelper.dp(context, 36f)
+        val handleSize = OverlayThemeHelper.dp(context, 44f)
         contentFrame.addView(
             resizeHandle,
             FrameLayout.LayoutParams(handleSize, handleSize, Gravity.BOTTOM or Gravity.END)
@@ -372,7 +426,7 @@ class FloatingWindowHost(
 
         root.addView(contentFrame, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f))
 
-        tv.setOnTouchListener { view, event ->
+        sv.setOnTouchListener { view, event ->
             val id = virtualDisplayId
             if (id <= 0 || view.width <= 0 || view.height <= 0) return@setOnTouchListener false
             val vx = (event.x / view.width) * displayWidth
@@ -392,46 +446,59 @@ class FloatingWindowHost(
             true
         }
 
-        tv.surfaceTextureListener = object : TextureView.SurfaceTextureListener {
-            override fun onSurfaceTextureAvailable(surface: SurfaceTexture, width: Int, height: Int) {
-                if (isDestroyed) return
-                liveSurface?.release()
-                liveSurface = Surface(surface)
-                if (virtualDisplay == null) {
-                    setupVirtualDisplay(liveSurface!!, hintPill)
-                } else {
-                    virtualDisplay?.surface = liveSurface
+        sv.holder.addCallback(object : SurfaceHolder.Callback {
+            override fun surfaceCreated(holder: SurfaceHolder) {
+                surfaceHolderRef = holder
+                if (isDestroyed || isMinimized) return
+                holder.setFixedSize(displayWidth, displayHeight)
+                if (virtualDisplay != null && holder.surface.isValid) {
+                    runCatching { virtualDisplay?.surface = holder.surface }
                     hintPill.visibility = View.GONE
                 }
             }
 
-            override fun onSurfaceTextureSizeChanged(surface: SurfaceTexture, width: Int, height: Int) {
-                if (width > 120 && height > 120) {
-                    displayWidth = width
-                    displayHeight = height
-                    runCatching {
-                        virtualDisplay?.resize(displayWidth, displayHeight, displayDpi)
+            override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
+                surfaceHolderRef = holder
+                if (isDestroyed || isMinimized || isResizing) return
+                if (width < 200 || height < 200) return
+
+                val evenW = makeEven(width)
+                val evenH = makeEven(height)
+
+                if (virtualDisplay == null) {
+                    displayWidth = evenW
+                    displayHeight = evenH
+                    displayDpi = computeDisplayDpi(evenW)
+                    holder.setFixedSize(displayWidth, displayHeight)
+                    if (holder.surface.isValid) {
+                        setupVirtualDisplay(holder.surface, hintPill)
                     }
+                } else {
+                    if (holder.surface.isValid) {
+                        runCatching { virtualDisplay?.surface = holder.surface }
+                        releaseOffscreenReader()
+                    }
+                    if (evenW != displayWidth || evenH != displayHeight) {
+                        displayWidth = evenW
+                        displayHeight = evenH
+                        displayDpi = computeDisplayDpi(evenW)
+                        holder.setFixedSize(displayWidth, displayHeight)
+                        runCatching {
+                            virtualDisplay?.resize(displayWidth, displayHeight, displayDpi)
+                        }
+                        refitTaskToDisplay()
+                    }
+                    hintPill.visibility = View.GONE
                 }
             }
 
-            override fun onSurfaceTextureDestroyed(surface: SurfaceTexture): Boolean {
+            override fun surfaceDestroyed(holder: SurfaceHolder) {
+                surfaceHolderRef = null
                 if (!isDestroyed && keepSurfaceAlive && virtualDisplay != null) {
                     attachOffscreenSurface()
                 }
-                liveSurface?.release()
-                liveSurface = null
-                return true
             }
-
-            override fun onSurfaceTextureUpdated(surface: SurfaceTexture) {
-                if (hintPill.visibility == View.VISIBLE) {
-                    hintPill.animate().alpha(0f).setDuration(220).withEndAction {
-                        hintPill.visibility = View.GONE
-                    }.start()
-                }
-            }
-        }
+        })
 
         val params = WindowManager.LayoutParams(
             winW,
@@ -443,8 +510,9 @@ class FloatingWindowHost(
             PixelFormat.TRANSLUCENT
         ).apply {
             gravity = Gravity.TOP or Gravity.START
-            x = ((screenWidth - winW) / 2 + offsetIndex * 22).coerceAtLeast(16)
-            y = ((screenHeight - winH) / 2 + offsetIndex * 26).coerceAtLeast(100)
+            alpha = 0f
+            x = ((screenWidth - winW) / 2 + offsetIndex * 22).coerceIn(8, (screenWidth - winW - 8).coerceAtLeast(8))
+            y = ((screenHeight - winH) / 2 + offsetIndex * 26).coerceIn(96, (screenHeight - winH - 96).coerceAtLeast(96))
         }
 
         attachDragMove(titleBar, params, root)
@@ -455,16 +523,7 @@ class FloatingWindowHost(
 
         runCatching {
             windowManager.addView(root, params)
-            root.scaleX = 0.84f
-            root.scaleY = 0.84f
-            root.alpha = 0f
-            root.animate()
-                .scaleX(1f)
-                .scaleY(1f)
-                .alpha(windowOpacity)
-                .setDuration(240)
-                .setInterpolator(OvershootInterpolator(1.08f))
-                .start()
+            animateWindowAlpha(0f, windowOpacity, 220L)
         }.onFailure {
             EventLogManager.log("Window", "Failed to add overlay window: ${it.message}", LogSeverity.ERROR)
             close()
@@ -473,6 +532,33 @@ class FloatingWindowHost(
 
         EventLogManager.log("Window", "Opened floating window for $label", LogSeverity.INFO)
         onStateChanged()
+    }
+
+    private fun animateWindowAlpha(from: Float, to: Float, durationMs: Long, onEnd: (() -> Unit)? = null) {
+        val view = windowView ?: return
+        val params = windowParams ?: return
+        alphaAnimator?.cancel()
+        alphaAnimator = ValueAnimator.ofFloat(from, to).apply {
+            duration = durationMs
+            interpolator = DecelerateInterpolator()
+            addUpdateListener {
+                if (isDestroyed || windowView == null) return@addUpdateListener
+                params.alpha = (it.animatedValue as Float).coerceIn(0f, 1f)
+                runCatching { windowManager.updateViewLayout(view, params) }
+            }
+            if (onEnd != null) {
+                addListener(object : android.animation.AnimatorListenerAdapter() {
+                    private var cancelled = false
+                    override fun onAnimationCancel(animation: android.animation.Animator) {
+                        cancelled = true
+                    }
+                    override fun onAnimationEnd(animation: android.animation.Animator) {
+                        if (!cancelled && !isDestroyed) onEnd()
+                    }
+                })
+            }
+            start()
+        }
     }
 
     private fun togglePin() {
@@ -488,12 +574,13 @@ class FloatingWindowHost(
     }
 
     private fun cycleOpacity() {
+        val previous = windowOpacity
         windowOpacity = when {
             windowOpacity > 0.85f -> 0.72f
             windowOpacity > 0.55f -> 0.48f
             else -> 1.0f
         }
-        windowView?.animate()?.alpha(windowOpacity)?.setDuration(180)?.start()
+        animateWindowAlpha(previous, windowOpacity, 180L)
         val palette = OverlayThemeHelper.paletteFor(themeStyle)
         opacityBtnIcon?.setColorFilter(if (windowOpacity < 0.99f) palette.warn else palette.textSecondary)
         onStateChanged()
@@ -501,9 +588,9 @@ class FloatingWindowHost(
 
     private fun setupVirtualDisplay(targetSurface: Surface, hintPill: TextView) {
         val displayManager = context.getSystemService(DisplayManager::class.java) ?: return
+        // PUBLIC + OWN_CONTENT_ONLY only (avoid PRESENTATION which causes OEM letterboxing/shrinking)
         val flags = DisplayManager.VIRTUAL_DISPLAY_FLAG_PUBLIC or
-            DisplayManager.VIRTUAL_DISPLAY_FLAG_OWN_CONTENT_ONLY or
-            DisplayManager.VIRTUAL_DISPLAY_FLAG_PRESENTATION
+            DisplayManager.VIRTUAL_DISPLAY_FLAG_OWN_CONTENT_ONLY
 
         val vd = runCatching {
             displayManager.createVirtualDisplay(
@@ -532,14 +619,20 @@ class FloatingWindowHost(
                 val (ok, msg) = ShizukuManager.launchApp(
                     component = componentName,
                     displayId = vdId,
-                    freeformMode = false
+                    freeformMode = false,
+                    left = 0,
+                    top = 0,
+                    right = displayWidth,
+                    bottom = displayHeight
                 )
                 if (!ok) {
                     hintPill.text = "Need Shizuku: $msg"
                 } else {
-                    delay(1400)
+                    delay(550)
+                    refitTaskToDisplay()
+                    delay(550)
                     if (hintPill.visibility == View.VISIBLE) {
-                        hintPill.animate().alpha(0f).setDuration(240).withEndAction {
+                        hintPill.animate().alpha(0f).setDuration(220).withEndAction {
                             hintPill.visibility = View.GONE
                         }.start()
                     }
@@ -548,22 +641,89 @@ class FloatingWindowHost(
         }
     }
 
+    private fun refitTaskToDisplay() {
+        val vdId = virtualDisplayId
+        if (vdId <= 0 || !ShizukuManager.state.value.isReady) return
+        val w = displayWidth
+        val h = displayHeight
+        val pkg = packageName
+        scope.launch {
+            ShizukuManager.execDiagnostic(
+                "TASK=\$(dumpsys activity recents | grep -m1 '$pkg' | sed -n 's/.*id=\\([0-9]*\\).*/\\1/p'); " +
+                    "if [ -n \"\$TASK\" ]; then " +
+                    "am task set-windowing-mode \$TASK 1 2>/dev/null || true; " +
+                    "am task resize \$TASK 0 0 $w $h 2>/dev/null || true; " +
+                    "fi"
+            )
+        }
+    }
+
     private fun attachOffscreenSurface() {
         val vd = virtualDisplay ?: return
-        if (!keepSurfaceAlive) return
-        if (offscreenTexture == null) {
-            offscreenTexture = SurfaceTexture(0).apply {
-                setDefaultBufferSize(displayWidth.coerceAtLeast(320), displayHeight.coerceAtLeast(420))
+        if (!keepSurfaceAlive || isDestroyed) return
+        val targetW = displayWidth.coerceAtLeast(320)
+        val targetH = displayHeight.coerceAtLeast(420)
+        if (offscreenReader == null || offscreenReaderW != targetW || offscreenReaderH != targetH) {
+            releaseOffscreenReader()
+            val thread = HandlerThread("FloatDockDrain-$sessionId").apply { start() }
+            val handler = Handler(thread.looper)
+            val reader = ImageReader.newInstance(targetW, targetH, PixelFormat.RGBA_8888, 2).apply {
+                setOnImageAvailableListener({ r ->
+                    // Drain every frame immediately so the BufferQueue never blocks when minimized or screen-off.
+                    runCatching { r.acquireLatestImage()?.close() }
+                }, handler)
             }
-            offscreenSurface = Surface(offscreenTexture)
+            offscreenThread = thread
+            offscreenHandler = handler
+            offscreenReader = reader
+            offscreenReaderW = targetW
+            offscreenReaderH = targetH
         }
-        runCatching { vd.surface = offscreenSurface }
+        val drainSurface = offscreenReader?.surface ?: return
+        if (drainSurface.isValid) {
+            runCatching { vd.surface = drainSurface }
+        }
+    }
+
+    private fun releaseOffscreenReader() {
+        runCatching { offscreenReader?.close() }
+        offscreenReader = null
+        offscreenReaderW = 0
+        offscreenReaderH = 0
+        offscreenHandler = null
+        runCatching { offscreenThread?.quitSafely() }
+        offscreenThread = null
     }
 
     fun ensureBackgroundSurfaceAlive() {
         if (isDestroyed) return
-        if (isMinimized && keepSurfaceAlive && virtualDisplay != null) {
+        if (keepSurfaceAlive && virtualDisplay != null) {
             attachOffscreenSurface()
+        }
+    }
+
+    fun onScreenOff() {
+        if (isDestroyed) return
+        // Swap BOTH open and minimized virtual displays onto the frame-draining offscreen surface
+        // so Android doesn't stall/pause the app when the physical display powers down.
+        if (keepSurfaceAlive && virtualDisplay != null) {
+            attachOffscreenSurface()
+        }
+    }
+
+    fun onScreenOn() {
+        if (isDestroyed || isMinimized) return
+        surfaceHolderRef?.let { holder ->
+            if (holder.surface.isValid && virtualDisplay != null) {
+                holder.setFixedSize(displayWidth, displayHeight)
+                runCatching {
+                    virtualDisplay?.surface = holder.surface
+                    virtualDisplay?.resize(displayWidth, displayHeight, displayDpi)
+                }
+                releaseOffscreenReader()
+                hintPillRef?.visibility = View.GONE
+                refitTaskToDisplay()
+            }
         }
     }
 
@@ -571,23 +731,13 @@ class FloatingWindowHost(
         if (isMinimized || isDestroyed) return
         isMinimized = true
 
+        // Keep VirtualDisplay alive on offscreen surface before hiding SurfaceView
         if (virtualDisplay != null && keepSurfaceAlive) {
             attachOffscreenSurface()
         }
 
-        windowView?.let { v ->
-            v.animate()
-                .scaleX(0.4f)
-                .scaleY(0.4f)
-                .alpha(0f)
-                .setDuration(180)
-                .withEndAction {
-                    v.visibility = View.GONE
-                    v.scaleX = 1f
-                    v.scaleY = 1f
-                    v.alpha = windowOpacity
-                }
-                .start()
+        animateWindowAlpha(windowOpacity, 0f, 160L) {
+            windowView?.visibility = View.GONE
         }
 
         showMiniBubble(0)
@@ -617,26 +767,20 @@ class FloatingWindowHost(
         isMinimized = false
         removeMiniBubble()
 
-        windowView?.let { v ->
-            v.visibility = View.VISIBLE
-            v.scaleX = 0.72f
-            v.scaleY = 0.72f
-            v.alpha = 0f
-            v.animate()
-                .scaleX(1f)
-                .scaleY(1f)
-                .alpha(windowOpacity)
-                .setDuration(220)
-                .setInterpolator(OvershootInterpolator(1.06f))
-                .start()
+        windowView?.visibility = View.VISIBLE
+        surfaceHolderRef?.let { holder ->
+            holder.setFixedSize(displayWidth, displayHeight)
+            if (holder.surface.isValid && virtualDisplay != null) {
+                runCatching {
+                    virtualDisplay?.surface = holder.surface
+                    virtualDisplay?.resize(displayWidth, displayHeight, displayDpi)
+                }
+                releaseOffscreenReader()
+                hintPillRef?.visibility = View.GONE
+            }
         }
-
-        val st = textureView?.surfaceTexture
-        if (st != null && virtualDisplay != null) {
-            liveSurface?.release()
-            liveSurface = Surface(st)
-            runCatching { virtualDisplay?.surface = liveSurface }
-        }
+        animateWindowAlpha(0f, windowOpacity, 200L)
+        refitTaskToDisplay()
         EventLogManager.log("Window", "Restored $label from background bubble", LogSeverity.INFO)
         onStateChanged()
     }
@@ -646,7 +790,7 @@ class FloatingWindowHost(
         if (miniBubbleView != null) return
         val palette = OverlayThemeHelper.paletteFor(themeStyle)
         val bubbleSize = OverlayThemeHelper.dp(context, 54f)
-        val totalSize = OverlayThemeHelper.dp(context, 64f)
+        val totalSize = OverlayThemeHelper.dp(context, 66f)
 
         val container = FrameLayout(context).apply {
             contentDescription = "$label minimized floating bubble"
@@ -687,7 +831,7 @@ class FloatingWindowHost(
         container.addView(
             liveDot,
             FrameLayout.LayoutParams(dotSize, dotSize, Gravity.BOTTOM or Gravity.END).apply {
-                setMargins(0, 0, OverlayThemeHelper.dp(context, 4f), OverlayThemeHelper.dp(context, 4f))
+                setMargins(0, 0, OverlayThemeHelper.dp(context, 5f), OverlayThemeHelper.dp(context, 5f))
             }
         )
 
@@ -845,6 +989,7 @@ class FloatingWindowHost(
         var initialY = 0
         var downX = 0f
         var downY = 0f
+        var moved = false
         handle.setOnTouchListener { _, event ->
             if (isPinned) return@setOnTouchListener false
             when (event.actionMasked) {
@@ -853,14 +998,27 @@ class FloatingWindowHost(
                     initialY = params.y
                     downX = event.rawX
                     downY = event.rawY
+                    moved = false
                     true
                 }
                 MotionEvent.ACTION_MOVE -> {
-                    params.x = (initialX + (event.rawX - downX).toInt())
-                        .coerceIn(-params.width / 3, screenWidth - params.width / 3)
-                    params.y = (initialY + (event.rawY - downY).toInt())
-                        .coerceIn(0, screenHeight - OverlayThemeHelper.dp(context, 60f))
+                    val dx = (event.rawX - downX).toInt()
+                    val dy = (event.rawY - downY).toInt()
+                    if (abs(dx) > 6 || abs(dy) > 6) moved = true
+                    params.x = (initialX + dx).coerceIn(-params.width / 3, screenWidth - params.width / 3)
+                    params.y = (initialY + dy).coerceIn(0, screenHeight - OverlayThemeHelper.dp(context, 60f))
                     runCatching { windowManager.updateViewLayout(root, params) }
+                    true
+                }
+                MotionEvent.ACTION_UP -> {
+                    if (!moved) {
+                        val now = SystemClock.uptimeMillis()
+                        if (now - lastTitleTapMs < 320L) {
+                            refitTaskToDisplay()
+                            EventLogManager.log("Window", "Re-fitted $label to window", LogSeverity.INFO)
+                        }
+                        lastTitleTapMs = now
+                    }
                     true
                 }
                 else -> false
@@ -880,11 +1038,12 @@ class FloatingWindowHost(
         var downX = 0f
         var downY = 0f
         val minW = OverlayThemeHelper.dp(context, 220f)
-        val minH = OverlayThemeHelper.dp(context, 250f)
+        val minH = OverlayThemeHelper.dp(context, 260f)
         handle.setOnTouchListener { _, event ->
             if (isPinned) return@setOnTouchListener false
             when (event.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
+                    isResizing = true
                     startW = params.width
                     startH = params.height
                     downX = event.rawX
@@ -892,15 +1051,19 @@ class FloatingWindowHost(
                     true
                 }
                 MotionEvent.ACTION_MOVE -> {
-                    params.width = (startW + (event.rawX - downX).toInt()).coerceIn(minW, screenWidth)
-                    params.height = (startH + (event.rawY - downY).toInt()).coerceIn(minH, screenHeight - 80)
+                    params.width = makeEven((startW + (event.rawX - downX).toInt()).coerceIn(minW, screenWidth))
+                    params.height = makeEven((startH + (event.rawY - downY).toInt()).coerceIn(minH, screenHeight - 80))
                     runCatching { windowManager.updateViewLayout(root, params) }
                     true
                 }
-                MotionEvent.ACTION_UP -> {
-                    displayWidth = params.width.coerceAtLeast(320)
-                    displayHeight = (params.height - titleHeight).coerceAtLeast(320)
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    isResizing = false
+                    displayWidth = makeEven(params.width)
+                    displayHeight = makeEven(params.height - titleHeight - 1)
+                    displayDpi = computeDisplayDpi(displayWidth)
+                    surfaceHolderRef?.setFixedSize(displayWidth, displayHeight)
                     runCatching { virtualDisplay?.resize(displayWidth, displayHeight, displayDpi) }
+                    refitTaskToDisplay()
                     true
                 }
                 else -> false
@@ -918,20 +1081,20 @@ class FloatingWindowHost(
     fun close() {
         if (isDestroyed) return
         isDestroyed = true
+        alphaAnimator?.cancel()
+        alphaAnimator = null
         removeMiniBubble()
         windowView?.let { v ->
             runCatching { windowManager.removeView(v) }
         }
         windowView = null
         windowParams = null
+        surfaceView = null
+        surfaceHolderRef = null
+        hintPillRef = null
         runCatching { virtualDisplay?.release() }
         virtualDisplay = null
-        runCatching { liveSurface?.release() }
-        liveSurface = null
-        runCatching { offscreenSurface?.release() }
-        offscreenSurface = null
-        runCatching { offscreenTexture?.release() }
-        offscreenTexture = null
+        releaseOffscreenReader()
         EventLogManager.log("Window", "Closed $label", LogSeverity.INFO)
         onClosed(this)
     }

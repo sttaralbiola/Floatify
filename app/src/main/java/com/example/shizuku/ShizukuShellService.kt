@@ -125,8 +125,11 @@ class ShizukuShellService : IShizukuShellService.Stub() {
         if (displayId > 0) {
             cmd.add("--display")
             cmd.add(displayId.toString())
-        }
-        if (freeformMode && displayId <= 0) {
+            // Explicitly force fullscreen windowing inside the virtual display so OEMs with
+            // global freeform enabled don't open apps in a tiny offset sub-rectangle.
+            cmd.add("--windowingMode")
+            cmd.add("1")
+        } else if (freeformMode) {
             cmd.add("--windowingMode")
             cmd.add("5")
         }
@@ -141,13 +144,12 @@ class ShizukuShellService : IShizukuShellService.Stub() {
 
         var res = runProcess(cmd)
         if (res.exitCode != 0 || res.output.contains("Error", ignoreCase = true) || res.output.contains("Exception")) {
-            // Retry without --windowingMode if OEM shell flags differ (Android 14/15/16)
+            // Retry via cmd activity start-activity (some OEMs reject --windowingMode on am start)
             val fallbackCmd = mutableListOf("cmd", "activity", "start-activity")
             if (displayId > 0) {
                 fallbackCmd.add("--display")
                 fallbackCmd.add(displayId.toString())
-            }
-            if (freeformMode && displayId <= 0) {
+            } else if (freeformMode) {
                 fallbackCmd.add("--windowingMode")
                 fallbackCmd.add("5")
             }
@@ -156,14 +158,35 @@ class ShizukuShellService : IShizukuShellService.Stub() {
             res = runProcess(fallbackCmd)
         }
 
-        // If native freeform succeeded and bounds were supplied, try moving/resizing task via am stack/task
-        if (freeformMode && displayId <= 0 && res.exitCode == 0 && right > left && bottom > top) {
+        // Fallback without --windowingMode flag if am start itself failed on that OEM build
+        if (displayId > 0 && (res.exitCode != 0 || res.output.contains("Error", ignoreCase = true))) {
+            val plainCmd = listOf(
+                "am", "start",
+                "--display", displayId.toString(),
+                "-a", "android.intent.action.MAIN",
+                "-c", "android.intent.category.LAUNCHER",
+                "-f", "0x10000000",
+                "-n", safeComponent
+            )
+            res = runProcess(plainCmd)
+        }
+
+        // Ensure task fills virtual display or matches requested native freeform bounds
+        if (res.exitCode == 0 && right > left && bottom > top) {
             val pkg = safeComponent.substringBefore("/")
+            val targetL = if (displayId > 0) 0 else left
+            val targetT = if (displayId > 0) 0 else top
+            val targetR = if (displayId > 0) (right - left) else right
+            val targetB = if (displayId > 0) (bottom - top) else bottom
+            val winMode = if (displayId > 0) 1 else 5
             runProcess(
                 listOf(
                     "sh", "-c",
                     "TASK=\$(dumpsys activity recents | grep -m1 '$pkg' | sed -n 's/.*id=\\([0-9]*\\).*/\\1/p'); " +
-                        "if [ -n \"\$TASK\" ]; then am task resize \$TASK $left $top $right $bottom 2>/dev/null || true; fi"
+                        "if [ -n \"\$TASK\" ]; then " +
+                        "am task set-windowing-mode \$TASK $winMode 2>/dev/null || true; " +
+                        "am task resize \$TASK $targetL $targetT $targetR $targetB 2>/dev/null || true; " +
+                        "fi"
                 )
             )
         }
@@ -203,10 +226,15 @@ class ShizukuShellService : IShizukuShellService.Stub() {
             return "ERROR: Invalid package"
         }
         val r1 = runProcess(listOf("cmd", "deviceidle", "whitelist", "+$pkg"))
+        runProcess(listOf("cmd", "deviceidle", "tempwhitelist", "+$pkg", "86400000"))
         val r2 = runProcess(listOf("appops", "set", pkg, "RUN_ANY_IN_BACKGROUND", "allow"))
         val r3 = runProcess(listOf("appops", "set", pkg, "RUN_IN_BACKGROUND", "allow"))
+        runProcess(listOf("appops", "set", pkg, "WAKE_LOCK", "allow"))
+        runProcess(listOf("appops", "set", pkg, "START_FOREGROUND", "allow"))
+        runProcess(listOf("am", "set-standby-bucket", pkg, "active"))
+        runProcess(listOf("cmd", "appops", "set", pkg, "PROJECT_MEDIA", "allow"))
         val ok = r1.exitCode == 0 || r2.exitCode == 0 || r3.exitCode == 0
-        return if (ok) "OK: $pkg whitelisted" else "ERROR: ${r1.output} ${r2.output}"
+        return if (ok) "OK: $pkg whitelisted (Doze+AppOps+Standby)" else "ERROR: ${r1.output} ${r2.output}"
     }
 
     @SuppressLint("PrivateApi", "DiscouragedPrivateApi")

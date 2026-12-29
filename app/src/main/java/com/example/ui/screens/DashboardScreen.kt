@@ -13,6 +13,7 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -326,7 +327,7 @@ fun DashboardScreen(
             item {
                 SectionHeader(
                     title = "Floating Dock Apps",
-                    subtitle = "Tap an app to float, or launch a multi-window group",
+                    subtitle = "Tap to float or launch group",
                     trailing = {
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             if (selectedAppInfos.size >= 2) {
@@ -390,12 +391,13 @@ fun DashboardScreen(
                                         Box(
                                             modifier = Modifier
                                                 .align(Alignment.BottomEnd)
-                                                .size(12.dp)
+                                                .size(13.dp)
                                                 .clip(CircleShape)
                                                 .background(
                                                     if (mode == LaunchMode.VIRTUAL_DISPLAY) MaterialTheme.colorScheme.primary
                                                     else StatusEmerald
                                                 )
+                                                .border(1.5.dp, Color(0xFF0B0C0E), CircleShape)
                                         )
                                     }
                                     Spacer(modifier = Modifier.height(6.dp))
@@ -463,9 +465,10 @@ fun DashboardScreen(
                                         Box(
                                             modifier = Modifier
                                                 .align(Alignment.BottomEnd)
-                                                .size(11.dp)
+                                                .size(12.dp)
                                                 .clip(CircleShape)
                                                 .background(if (session.isMinimized) StatusEmerald else MaterialTheme.colorScheme.primary)
+                                                .border(1.5.dp, Color(0xFF0B0C0E), CircleShape)
                                         )
                                     }
                                     Spacer(modifier = Modifier.width(12.dp))
