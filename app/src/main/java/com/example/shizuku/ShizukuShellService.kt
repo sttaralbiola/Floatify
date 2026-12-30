@@ -45,48 +45,30 @@ class ShizukuShellService : IShizukuShellService.Stub() {
         return "${result.exitCode}\n${result.output}"
     }
 
-    override fun injectMotionEvent(
-        displayId: Int,
-        action: Int,
-        x: Float,
-        y: Float,
-        downTime: Long,
-        eventTime: Long
-    ): Boolean {
+    override fun injectMotionEvent(displayId: Int, event: MotionEvent): Boolean {
         return try {
-            val event = MotionEvent.obtain(
-                downTime,
-                eventTime,
-                action,
-                x,
-                y,
-                if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) 0f else 1f,
-                1f,
-                0,
-                1f,
-                1f,
-                0,
-                0
-            )
-            val ok = try {
-                event.source = InputDevice.SOURCE_TOUCHSCREEN
-                injectViaBinder(displayId, event)
-            } finally {
-                event.recycle()
-            }
-            if (ok) return true
-
-            // Shell fallback on tap if OEM altered IInputManager signature
-            if (action == MotionEvent.ACTION_UP) {
-                val res = runProcess(
-                    listOf("input", "-d", displayId.toString(), "tap", x.toInt().toString(), y.toInt().toString())
-                )
-                res.exitCode == 0
+            // The MotionEvent arrives with all pointers, pointer IDs, action indices,
+            // pressure, timing, and historical samples intact.
+            event.source = InputDevice.SOURCE_TOUCHSCREEN
+            if (injectViaBinder(displayId, event)) {
+                true
+            } else if (event.actionMasked == MotionEvent.ACTION_UP && event.pointerCount == 1) {
+                // Last-resort compatibility fallback for a simple tap on OEM builds where
+                // the hidden input Binder signature is unavailable. Pinch requires Binder.
+                runProcess(
+                    listOf(
+                        "input", "-d", displayId.toString(), "tap",
+                        event.x.toInt().toString(), event.y.toInt().toString()
+                    )
+                ).exitCode == 0
             } else {
                 false
             }
         } catch (_: Throwable) {
             false
+        } finally {
+            // Binder unmarshals its own copy; release this transaction's parcelled event.
+            runCatching { event.recycle() }
         }
     }
 
