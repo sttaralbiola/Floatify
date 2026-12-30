@@ -106,6 +106,7 @@ class FloatingOverlayService : Service() {
                 Intent.ACTION_SCREEN_ON -> {
                     OverlayStateHolder.setScreenOff(false)
                     stopScreenOffHeartbeat()
+                    ensureWakeLocks()
                     activeWindows.forEach { it.onScreenOn() }
                     EventLogManager.log("ScreenOn", "Screen on — re-attached ${activeWindows.size} live window(s)", LogSeverity.INFO)
                 }
@@ -126,6 +127,9 @@ class FloatingOverlayService : Service() {
         createNotificationChannel()
         startForeground(NOTIF_ID, buildNotification())
         OverlayStateHolder.setServiceRunning(true)
+        OverlayStateHolder.setScreenOff(
+            getSystemService(PowerManager::class.java)?.isInteractive == false
+        )
 
         val filter = IntentFilter().apply {
             addAction(Intent.ACTION_SCREEN_OFF)
@@ -262,7 +266,11 @@ class FloatingOverlayService : Service() {
 
     @SuppressLint("WakelockTimeout")
     private fun ensureWakeLocks() {
-        if (currentSettings.keepScreenOffWakeLock) {
+        // These locks are only useful while the display is off and a floating session exists.
+        // Holding them during normal screen-on use needlessly increases battery drain.
+        val shouldKeepAwake = OverlayStateHolder.isScreenOff.value && activeWindows.isNotEmpty()
+
+        if (currentSettings.keepScreenOffWakeLock && shouldKeepAwake) {
             if (wakeLock == null) {
                 val pm = getSystemService(PowerManager::class.java)
                 wakeLock = pm?.newWakeLock(
@@ -272,16 +280,16 @@ class FloatingOverlayService : Service() {
                     setReferenceCounted(false)
                 }
             }
+            // A timeout prevents a leaked indefinite lock; the screen-off heartbeat refreshes it.
             if (wakeLock?.isHeld == false) {
-                runCatching { wakeLock?.acquire() }
-                OverlayStateHolder.setWakeLockHeld(true)
+                runCatching { wakeLock?.acquire(60_000L) }
             }
         } else {
             runCatching { if (wakeLock?.isHeld == true) wakeLock?.release() }
-            OverlayStateHolder.setWakeLockHeld(false)
         }
+        OverlayStateHolder.setWakeLockHeld(wakeLock?.isHeld == true)
 
-        if (currentSettings.keepWifiWakeLock) {
+        if (currentSettings.keepWifiWakeLock && shouldKeepAwake) {
             if (wifiLock == null) {
                 val wm = applicationContext.getSystemService(WifiManager::class.java)
                 val lockMode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
@@ -971,7 +979,7 @@ class FloatingOverlayService : Service() {
             }
         )
         activeWindows.add(host)
-        if (currentSettings.keepScreenOffWakeLock && ShizukuManager.state.value.isReady) {
+        if (currentSettings.keepScreenOffWakeLock && OverlayStateHolder.isScreenOff.value && ShizukuManager.state.value.isReady) {
             scope.launch { ShizukuManager.whitelistPackages(listOf(packageName)) }
         }
         host.start(activeWindows.lastIndex)
@@ -989,6 +997,7 @@ class FloatingOverlayService : Service() {
                 badge.text = list.size.toString()
             }
         }
+        ensureWakeLocks()
         updatePulseAnimation()
         updateNotification()
     }
