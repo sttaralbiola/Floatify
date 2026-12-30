@@ -280,9 +280,8 @@ class FloatingOverlayService : Service() {
                     setReferenceCounted(false)
                 }
             }
-            // A timeout prevents a leaked indefinite lock; the screen-off heartbeat refreshes it.
             if (wakeLock?.isHeld == false) {
-                runCatching { wakeLock?.acquire(60_000L) }
+                runCatching { wakeLock?.acquire() }
             }
         } else {
             runCatching { if (wakeLock?.isHeld == true) wakeLock?.release() }
@@ -996,6 +995,13 @@ class FloatingOverlayService : Service() {
                 badge.visibility = View.VISIBLE
                 badge.text = list.size.toString()
             }
+        }
+        // A service restored while the display is already off will not receive a new
+        // SCREEN_OFF broadcast; start/stop the heartbeat from the actual session state too.
+        if (OverlayStateHolder.isScreenOff.value && activeWindows.isNotEmpty()) {
+            if (screenOffKeepAliveJob?.isActive != true) startScreenOffHeartbeat()
+        } else {
+            stopScreenOffHeartbeat()
         }
         ensureWakeLocks()
         updatePulseAnimation()
