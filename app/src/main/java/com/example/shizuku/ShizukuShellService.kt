@@ -68,9 +68,12 @@ class ShizukuShellService : IShizukuShellService.Stub() {
                 0,
                 0
             )
-            event.source = InputDevice.SOURCE_TOUCHSCREEN
-            val ok = injectViaBinder(displayId, event)
-            event.recycle()
+            val ok = try {
+                event.source = InputDevice.SOURCE_TOUCHSCREEN
+                injectViaBinder(displayId, event)
+            } finally {
+                event.recycle()
+            }
             if (ok) return true
 
             // Shell fallback on tap if OEM altered IInputManager signature
@@ -282,28 +285,56 @@ class ShizukuShellService : IShizukuShellService.Stub() {
     private data class ProcessResult(val exitCode: Int, val output: String)
 
     private fun runProcess(args: List<String>): ProcessResult {
+        var process: Process? = null
         return try {
-            val pb = ProcessBuilder(args)
-            pb.redirectErrorStream(true)
-            val proc = pb.start()
+            val proc = ProcessBuilder(args).redirectErrorStream(true).start()
+            process = proc
+
             val output = StringBuilder()
-            BufferedReader(InputStreamReader(proc.inputStream)).use { reader ->
-                var line = reader.readLine()
-                while (line != null) {
-                    if (output.length < 8192) {
-                        output.append(line).append('\n')
+            val outputLock = Any()
+            // Drain stdout/stderr concurrently. Waiting for EOF before waitFor() made the
+            // previous timeout ineffective whenever a shell command stopped responding.
+            val readerThread = Thread({
+                try {
+                    BufferedReader(InputStreamReader(proc.inputStream)).use { reader ->
+                        while (true) {
+                            val line = reader.readLine() ?: break
+                            synchronized(outputLock) {
+                                if (output.length < 8192) {
+                                    val remaining = 8192 - output.length
+                                    output.append(line.take(remaining))
+                                    if (output.length < 8192) output.append('\n')
+                                }
+                            }
+                        }
                     }
-                    line = reader.readLine()
+                } catch (_: Throwable) {
+                    // The process may close its stream while being terminated after a timeout.
                 }
+            }, "FloatDock-ShellOutput").apply {
+                isDaemon = true
+                start()
             }
+
             val finished = proc.waitFor(6, TimeUnit.SECONDS)
             if (!finished) {
-                proc.destroyForcibly()
-                ProcessResult(-1, "Command timed out")
+                proc.destroy()
+                if (!proc.waitFor(250, TimeUnit.MILLISECONDS)) {
+                    proc.destroyForcibly()
+                }
+                readerThread.join(250)
+                ProcessResult(-1, "Command timed out after 6 seconds")
             } else {
-                ProcessResult(proc.exitValue(), output.toString().trim())
+                readerThread.join(500)
+                val captured = synchronized(outputLock) { output.toString().trim() }
+                ProcessResult(proc.exitValue(), captured)
             }
+        } catch (interrupted: InterruptedException) {
+            Thread.currentThread().interrupt()
+            process?.destroyForcibly()
+            ProcessResult(-1, "Command interrupted")
         } catch (t: Throwable) {
+            process?.destroyForcibly()
             ProcessResult(-1, t.message ?: "Execution failed")
         }
     }
