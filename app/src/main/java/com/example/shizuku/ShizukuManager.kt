@@ -6,6 +6,7 @@ import android.content.Intent
 import android.content.ServiceConnection
 import android.content.pm.PackageManager
 import android.os.IBinder
+import android.view.MotionEvent
 import com.example.BuildConfig
 import com.example.data.EventLogManager
 import com.example.data.LogSeverity
@@ -17,6 +18,8 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import rikka.shizuku.Shizuku
 
@@ -62,6 +65,9 @@ object ShizukuManager {
     private var shellService: IShizukuShellService? = null
     private var isInitialized = false
     private var isBinding = false
+
+    // Keep multi-pointer gesture events in their original DOWN/MOVE/POINTER/UP order.
+    private val inputEventMutex = Mutex()
 
     private val userServiceArgs by lazy {
         Shizuku.UserServiceArgs(
@@ -362,18 +368,18 @@ object ShizukuManager {
         ok to res
     }
 
-    fun injectMotionEventAsync(
-        displayId: Int,
-        action: Int,
-        x: Float,
-        y: Float,
-        downTime: Long,
-        eventTime: Long
-    ) {
+    fun injectMotionEventAsync(displayId: Int, event: MotionEvent) {
         val svc = shellService ?: return
+        // SurfaceView recycles its MotionEvent as soon as the listener returns. Keep an
+        // independent snapshot until the remote Shizuku transaction has completed.
+        val snapshot = MotionEvent.obtain(event)
         scope.launch {
-            runCatching {
-                svc.injectMotionEvent(displayId, action, x, y, downTime, eventTime)
+            try {
+                inputEventMutex.withLock {
+                    runCatching { svc.injectMotionEvent(displayId, snapshot) }
+                }
+            } finally {
+                snapshot.recycle()
             }
         }
     }
