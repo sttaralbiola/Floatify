@@ -7,6 +7,7 @@ import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.Color
 import android.graphics.Outline
+import android.graphics.Matrix
 import android.graphics.PixelFormat
 import android.graphics.Typeface
 import android.hardware.display.DisplayManager
@@ -429,20 +430,19 @@ class FloatingWindowHost(
         sv.setOnTouchListener { view, event ->
             val id = virtualDisplayId
             if (id <= 0 || view.width <= 0 || view.height <= 0) return@setOnTouchListener false
-            val vx = (event.x / view.width) * displayWidth
-            val vy = (event.y / view.height) * displayHeight
-            val now = SystemClock.uptimeMillis()
-            if (event.actionMasked == MotionEvent.ACTION_DOWN) {
-                touchDownTime = now
+
+            // Scale every pointer (and its history) from SurfaceView coordinates into the
+            // VirtualDisplay coordinate space. This preserves pinch, rotate, and multi-finger input.
+            val mappedEvent = MotionEvent.obtain(event)
+            val transform = Matrix().apply {
+                setScale(
+                    displayWidth.toFloat() / view.width.toFloat(),
+                    displayHeight.toFloat() / view.height.toFloat()
+                )
             }
-            ShizukuManager.injectMotionEventAsync(
-                displayId = id,
-                action = event.actionMasked,
-                x = vx,
-                y = vy,
-                downTime = if (touchDownTime > 0L) touchDownTime else now,
-                eventTime = now
-            )
+            mappedEvent.transform(transform)
+            ShizukuManager.injectMotionEventAsync(id, mappedEvent)
+            mappedEvent.recycle()
             true
         }
 
